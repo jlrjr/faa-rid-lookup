@@ -214,13 +214,14 @@ def get_serial_numbers_for_rid(rid_tracking: str, stats: BuildStats) -> Optional
                 "isPublic": "true",
                 "findBy": "docTrackingNumber",
                 "docTrackingNumber": rid_tracking,
+                "limit": -1
             },
             headers={
                 "Accept": "application/json",
                 "Content-Type": "application/json",
                 "client": "external",
             },
-            timeout=30
+            timeout=300
         )
 
         stats.api_calls += 1
