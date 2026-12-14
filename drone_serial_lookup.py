@@ -33,6 +33,11 @@ DEFAULT_DB_PATH = Path(__file__).parent / "drone_serials.db"
 # FAA API endpoint
 FAA_API_URL = "https://uasdoc.faa.gov/api/v1/serialNumbers"
 
+# Optional full serial list (every serial and range on every FAA DOC), used
+# offline after a local miss when the file exists. fetch_full_serials.py
+# downloads it.
+FULL_LIST_PATH = Path(__file__).parent / "remote-id.sqlite"
+
 
 def query_faa_api(serial_number: str) -> Optional[Dict[str, Any]]:
     """
@@ -121,7 +126,58 @@ def _serials_compatible_for_comparison(serial: str, range_start: str, range_end:
     end_is_numeric = _is_numeric_serial(range_end)
 
     # All three must have the same numeric/alphanumeric property
-    return serial_is_numeric == start_is_numeric == end_is_numeric
+    if not serial_is_numeric == start_is_numeric == end_is_numeric:
+        return False
+
+    # ...and the same length: string comparison across lengths gives false
+    # matches.
+    if not len(serial) == len(range_start) == len(range_end):
+        return False
+
+    # A CTA-2063 serial starts with its 4-character manufacturer code, and a
+    # range belongs to the manufacturer of its first serial. The FAA lists
+    # Zephyr OKO-250 as 1795F250ZS2201000000-1975F250ZS5012000000 (1975 for
+    # 1795 in the end value), which otherwise swallows every serial from
+    # manufacturer codes 1795 to 1975 (Hoverfly 1867..., SJRC 1892..., ...).
+    if not serial_is_numeric and serial[:4] != range_start[:4]:
+        return False
+
+    return True
+
+
+def lookup_full_list(serial_number: str,
+                     full_list_path: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """
+    Look a serial up in the full FAA serial list, if it has been downloaded.
+
+    Returns a dict with rid_tracking, status, make and model, or None when the
+    file is absent or has no match.
+    """
+    path = Path(full_list_path) if full_list_path else FULL_LIST_PATH
+    if not path.exists():
+        return None
+    conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+    try:
+        row = conn.execute("""
+            SELECT d.tracking_number, d.status, d.make, d.model
+            FROM serials s JOIN docs d USING (tracking_number)
+            WHERE s.serial = ?
+        """, (serial_number,)).fetchone()
+        if row is None:
+            for first, last, *info in conn.execute("""
+                SELECT r.first, r.last, d.tracking_number, d.status, d.make, d.model
+                FROM serial_ranges r JOIN docs d USING (tracking_number)
+                WHERE ? BETWEEN r.first AND r.last
+                ORDER BY r.first
+            """, (serial_number,)):
+                if _serials_compatible_for_comparison(serial_number, first, last):
+                    row = info
+                    break
+    finally:
+        conn.close()
+    if row is None:
+        return None
+    return {"rid_tracking": row[0], "status": row[1], "make": row[2], "model": row[3]}
 
 
 def add_serial_to_database(serial_number: str, drone_info: Dict[str, Any],
@@ -169,7 +225,8 @@ def add_serial_to_database(serial_number: str, drone_info: Dict[str, Any],
 
 
 def lookup_serial(serial_number: str, db_path: Optional[str] = None,
-                 use_api_fallback: bool = False, add_to_db: bool = False) -> Dict[str, Any]:
+                 use_api_fallback: bool = False, add_to_db: bool = False,
+                 full_list_path: Optional[str] = None) -> Dict[str, Any]:
     """
     Look up a drone serial number in the FAA Remote ID database.
 
@@ -178,6 +235,8 @@ def lookup_serial(serial_number: str, db_path: Optional[str] = None,
         db_path: Optional path to the database file. If None, uses default location.
         use_api_fallback: If True, query FAA API when local DB has no match
         add_to_db: If True, add API results to local database (requires use_api_fallback=True)
+        full_list_path: Optional path to the full serial list. If None, uses
+            remote-id.sqlite next to this module when it exists.
 
     Returns:
         A dictionary containing:
@@ -189,7 +248,8 @@ def lookup_serial(serial_number: str, db_path: Optional[str] = None,
         - make (str|None): Manufacturer name
         - model (str|None): Model name
         - mfr_serial (str|None): Manufacturer serial number
-        - source (str): 'local' if found in DB, 'api' if from FAA API, 'none' if not found
+        - source (str): 'local' if found in DB, 'full_list' if found in the
+          downloaded full serial list, 'api' if from FAA API, 'none' if not found
 
     Example:
         >>> result = lookup_serial("2146BF3300000000")
@@ -288,6 +348,20 @@ def lookup_serial(serial_number: str, db_path: Optional[str] = None,
                 break
 
         conn.close()
+
+        # Not in the local DB: try the full serial list, if downloaded
+        if not result["found"]:
+            full = lookup_full_list(serial_number, full_list_path)
+            if full:
+                result.update({
+                    "found": True,
+                    "rid_tracking": full["rid_tracking"],
+                    "description": "Remote ID (RID)",
+                    "status": full["status"],
+                    "make": full["make"],
+                    "model": full["model"],
+                    "source": "full_list"
+                })
 
         # If not found locally and API fallback is enabled, try FAA API
         if not result["found"] and use_api_fallback:
